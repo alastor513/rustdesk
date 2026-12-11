@@ -29,9 +29,7 @@ jobs:
 
       - name: Install vcpkg dependencies
         run: |
-          git clone https://github.com/microsoft/vcpkg.git C:\vcpkg
-          C:\vcpkg\bootstrap-vcpkg.bat
-          C:\vcpkg\vcpkg.exe install libvpx:x64-windows-static libyuv:x64-windows-static opus:x64-windows-static aom:x64-windows-static
+          C:\vcpkg\vcpkg.exe install --triplet x64-windows-static
 
       - name: Generate Flutter Rust Bridge
         run: |
