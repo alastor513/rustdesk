@@ -10,12 +10,13 @@ env:
   RS_PUB_KEY: ${{ secrets.RS_PUB_KEY }}
   VCPKG_ROOT: C:\vcpkg
   VCPKGRS_TRIPLET: x64-windows-static
+  VCPKG_DEFAULT_TRIPLET: x64-windows-static
+  VCPKG_DEFAULT_HOST_TRIPLET: x64-windows-static
   FLUTTER_VERSION: "3.24.5"
   FRB_VERSION: "1.80.1"
 
 jobs:
   build-windows:
-    # windows-2022 usa Visual Studio 2022 (compatible con Flutter 3.24.5 y vcpkg.json de RustDesk)
     runs-on: windows-2022
     defaults:
       run:
@@ -56,6 +57,7 @@ jobs:
           key: win2022-cargo-frb${{ env.FRB_VERSION }}-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
             win2022-cargo-frb${{ env.FRB_VERSION }}-
+          save-always: true
 
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
@@ -68,17 +70,25 @@ jobs:
         uses: actions/cache@v4
         with:
           path: C:\vcpkg\installed
-          key: win2022-vcpkg-${{ env.VCPKGRS_TRIPLET }}-${{ hashFiles('vcpkg.json', 'res/vcpkg/**') }}
+          key: win2022-vcpkg-hoststatic-${{ env.VCPKGRS_TRIPLET }}-${{ hashFiles('vcpkg.json', 'res/vcpkg/**') }}
           restore-keys: |
-            win2022-vcpkg-${{ env.VCPKGRS_TRIPLET }}-
+            win2022-vcpkg-hoststatic-${{ env.VCPKGRS_TRIPLET }}-
+          save-always: true
 
       - name: Install vcpkg dependencies (manifest mode)
         run: |
           $installedRoot = "$env:VCPKG_ROOT\installed\$env:VCPKGRS_TRIPLET"
-          $hasAvcodec = Test-Path "$installedRoot\include\libavcodec\avcodec.h"
-          $hasLibmfx  = Test-Path "$installedRoot\lib\libmfx.lib"
+          $requiredFiles = @(
+            "$installedRoot\include\libavcodec\avcodec.h",
+            "$installedRoot\lib\avcodec.lib",
+            "$installedRoot\lib\avformat.lib",
+            "$installedRoot\lib\avutil.lib",
+            "$installedRoot\lib\libmfx.lib"
+          )
 
-          if (-not ($hasAvcodec -and $hasLibmfx)) {
+          $missing = $requiredFiles | Where-Object { -not (Test-Path $_) }
+
+          if ($missing.Count -gt 0) {
             if (-not (Test-Path "$env:VCPKG_ROOT\vcpkg.exe")) {
               Push-Location $env:VCPKG_ROOT
               .\bootstrap-vcpkg.bat -disableMetrics
@@ -96,19 +106,16 @@ jobs:
               if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             }
 
-            # Ejecutar desde la raíz del repo para usar vcpkg.json y ./res/vcpkg
             & "$env:VCPKG_ROOT\vcpkg.exe" install `
               --triplet $env:VCPKGRS_TRIPLET `
+              --host-triplet $env:VCPKGRS_TRIPLET `
               --x-install-root="$env:VCPKG_ROOT\installed"
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
 
-          if (-not (Test-Path "$installedRoot\include\libavcodec\avcodec.h")) {
-            Write-Error "Falta libavcodec/avcodec.h en $installedRoot\include"
-            exit 1
-          }
-          if (-not (Test-Path "$installedRoot\lib\libmfx.lib")) {
-            Write-Error "Falta libmfx.lib en $installedRoot\lib"
+          $stillMissing = $requiredFiles | Where-Object { -not (Test-Path $_) }
+          if ($stillMissing.Count -gt 0) {
+            Write-Error "Faltan ficheros requeridos en ${installedRoot}: $($stillMissing -join ', ')"
             exit 1
           }
 
