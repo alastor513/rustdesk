@@ -9,10 +9,17 @@ env:
   RENDEZVOUS_SERVER: ${{ secrets.RENDEZVOUS_SERVER }}
   RS_PUB_KEY: ${{ secrets.RS_PUB_KEY }}
   VCPKG_ROOT: C:\vcpkg
+  VCPKGRS_TRIPLET: x64-windows-static
+  # Ajusta FLUTTER_VERSION si tu fork especifica otra en .github/workflows/flutter-build.yml
+  FLUTTER_VERSION: "3.24.5"
+  FRB_VERSION: "1.80.1"
 
 jobs:
   build-windows:
     runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
 
     steps:
       - name: Checkout repository
@@ -20,8 +27,13 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Install unzip (required by flutter-action on windows-2025)
-        run: choco install unzip -y
+      - name: Install unzip and ensure LLVM
+        run: |
+          choco install unzip -y
+          if (-not (Test-Path "C:\Program Files\LLVM\bin\libclang.dll")) {
+            choco install llvm -y
+          }
+          "LIBCLANG_PATH=C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -37,14 +49,14 @@ jobs:
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-cargo-frb${{ env.FRB_VERSION }}-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-cargo-
+            ${{ runner.os }}-cargo-frb${{ env.FRB_VERSION }}-
 
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
         with:
-          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
           architecture: X64
           cache: true
 
@@ -52,39 +64,50 @@ jobs:
         uses: actions/cache@v4
         with:
           path: C:\vcpkg\installed
-          key: ${{ runner.os }}-vcpkg-${{ hashFiles('vcpkg.json') }}
+          key: ${{ runner.os }}-vcpkg-${{ env.VCPKGRS_TRIPLET }}-hwcodec-v1
           restore-keys: |
-            ${{ runner.os }}-vcpkg-
+            ${{ runner.os }}-vcpkg-${{ env.VCPKGRS_TRIPLET }}-
 
       - name: Install vcpkg dependencies
         run: |
-          cd C:\vcpkg
-          .\bootstrap-vcpkg.bat -disableMetrics
-          .\vcpkg.exe install --triplet x64-windows-static-md libvpx libyuv opus aom
+          Push-Location $env:VCPKG_ROOT
+          if (-not (Test-Path ".\vcpkg.exe")) {
+            .\bootstrap-vcpkg.bat -disableMetrics
+          }
+          .\vcpkg.exe install --triplet $env:VCPKGRS_TRIPLET libvpx libyuv opus aom "ffmpeg[amf,core,nvcodec,qsv]"
+          Pop-Location
+
+      - name: Get Flutter dependencies
+        working-directory: flutter
+        run: flutter pub get
 
       - name: Generate Flutter Rust Bridge bindings
         run: |
-          cargo install cargo-expand
-          cargo install flutter_rust_bridge_codegen --version 1.82.6
-          flutter_rust_bridge_codegen --rust-input src/flutter_ffi.rs --dart-output flutter/lib/generated_bridge.dart --c-output flutter/windows/runner/bridge_generated.h
+          $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
+          if (-not (Get-Command cargo-expand -ErrorAction SilentlyContinue)) {
+            cargo install cargo-expand --locked
+          }
+          if (-not (Get-Command flutter_rust_bridge_codegen -ErrorAction SilentlyContinue)) {
+            cargo install flutter_rust_bridge_codegen --version ${{ env.FRB_VERSION }} --features uuid --locked
+          }
+          flutter_rust_bridge_codegen `
+            --rust-input src/flutter_ffi.rs `
+            --dart-output flutter/lib/generated_bridge.dart `
+            --llvm-path "C:\Program Files\LLVM"
 
-      - name: Build RustDesk core (Rust)
-        run: |
-          python build.py --flutter --hwcodec
+      - name: Build RustDesk (Rust core + Flutter Windows UI)
+        run: python build.py --portable --flutter --hwcodec --skip-portable-pack
 
-      - name: Build Flutter Windows UI
-        working-directory: flutter
+      - name: Package portable build
         run: |
-          flutter pub get
-          flutter build windows --release
-
-      - name: Package portable / installer
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force -Path dist
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item -Path "flutter\build\windows\x64\runner\Release\*" -Destination "dist\" -Recurse -Force
-          Copy-Item -Path "target\release\rustdesk.dll" -Destination "dist\" -Force -ErrorAction SilentlyContinue
           Copy-Item -Path "target\release\librustdesk.dll" -Destination "dist\" -Force -ErrorAction SilentlyContinue
+          Copy-Item -Path "target\release\rustdesk.dll" -Destination "dist\" -Force -ErrorAction SilentlyContinue
+          if (-not (Get-ChildItem -Path "dist" -Filter "*.exe")) {
+            Write-Error "No se encontró el ejecutable .exe en dist/"
+            exit 1
+          }
 
       - name: Upload Windows Artifact
         uses: actions/upload-artifact@v4
