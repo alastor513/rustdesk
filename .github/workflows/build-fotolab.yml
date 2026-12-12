@@ -1,48 +1,93 @@
-name: Build Fotolab Portable
+name: Build RustDesk Fotolab (Windows)
 
 on:
+  push:
+    branches: [ master ]
   workflow_dispatch:
+
+env:
+  RENDEZVOUS_SERVER: ${{ secrets.RENDEZVOUS_SERVER }}
+  RS_PUB_KEY: ${{ secrets.RS_PUB_KEY }}
+  VCPKG_ROOT: C:\vcpkg
 
 jobs:
   build-windows:
     runs-on: windows-latest
-    env:
-      RENDEZVOUS_SERVER: ${{ secrets.RENDEZVOUS_SERVER }}
-      RS_PUB_KEY: ${{ secrets.RS_PUB_KEY }}
-      VCPKG_ROOT: C:\vcpkg
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           submodules: recursive
 
+      - name: Install unzip (required by flutter-action on windows-2025)
+        run: choco install unzip -y
+
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
         with:
+          toolchain: stable
           targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo binaries and registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
 
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
         with:
-          channel: 'stable'
+          channel: stable
+          architecture: X64
           cache: true
+
+      - name: Cache vcpkg dependencies
+        uses: actions/cache@v4
+        with:
+          path: C:\vcpkg\installed
+          key: ${{ runner.os }}-vcpkg-${{ hashFiles('vcpkg.json') }}
+          restore-keys: |
+            ${{ runner.os }}-vcpkg-
 
       - name: Install vcpkg dependencies
         run: |
-          C:\vcpkg\vcpkg.exe install --triplet x64-windows-static
+          cd C:\vcpkg
+          .\bootstrap-vcpkg.bat -disableMetrics
+          .\vcpkg.exe install --triplet x64-windows-static-md libvpx libyuv opus aom
 
-      - name: Generate Flutter Rust Bridge
+      - name: Generate Flutter Rust Bridge bindings
         run: |
           cargo install cargo-expand
           cargo install flutter_rust_bridge_codegen --version 1.82.6
           flutter_rust_bridge_codegen --rust-input src/flutter_ffi.rs --dart-output flutter/lib/generated_bridge.dart --c-output flutter/windows/runner/bridge_generated.h
 
-      - name: Build RustDesk Portable (x64)
+      - name: Build RustDesk core (Rust)
         run: |
-          python build.py --portable --flutter
+          python build.py --flutter --hwcodec
 
-      - name: Upload Portable EXE
+      - name: Build Flutter Windows UI
+        working-directory: flutter
+        run: |
+          flutter pub get
+          flutter build windows --release
+
+      - name: Package portable / installer
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist
+          Copy-Item -Path "flutter\build\windows\x64\runner\Release\*" -Destination "dist\" -Recurse -Force
+          Copy-Item -Path "target\release\rustdesk.dll" -Destination "dist\" -Force -ErrorAction SilentlyContinue
+          Copy-Item -Path "target\release\librustdesk.dll" -Destination "dist\" -Force -ErrorAction SilentlyContinue
+
+      - name: Upload Windows Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Fotolab-Soporte-Portable
-          path: flutter/build/windows/x64/runner/Release/*.exe
+          name: rustdesk-fotolab-windows-x64
+          path: dist/
