@@ -10,13 +10,13 @@ env:
   RS_PUB_KEY: ${{ secrets.RS_PUB_KEY }}
   VCPKG_ROOT: C:\vcpkg
   VCPKGRS_TRIPLET: x64-windows-static
-  # Ajusta FLUTTER_VERSION si tu fork especifica otra en .github/workflows/flutter-build.yml
   FLUTTER_VERSION: "3.24.5"
   FRB_VERSION: "1.80.1"
 
 jobs:
   build-windows:
-    runs-on: windows-latest
+    # windows-2022 usa Visual Studio 2022 (compatible con Flutter 3.24.5 y vcpkg.json de RustDesk)
+    runs-on: windows-2022
     defaults:
       run:
         shell: pwsh
@@ -27,11 +27,15 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Install unzip and ensure LLVM
+      - name: Ensure unzip and LLVM
         run: |
-          choco install unzip -y
+          if (-not (Get-Command unzip -ErrorAction SilentlyContinue)) {
+            choco install unzip -y
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
           if (-not (Test-Path "C:\Program Files\LLVM\bin\libclang.dll")) {
             choco install llvm -y
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
           "LIBCLANG_PATH=C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
@@ -49,9 +53,9 @@ jobs:
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
-          key: ${{ runner.os }}-cargo-frb${{ env.FRB_VERSION }}-${{ hashFiles('**/Cargo.lock') }}
+          key: win2022-cargo-frb${{ env.FRB_VERSION }}-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-cargo-frb${{ env.FRB_VERSION }}-
+            win2022-cargo-frb${{ env.FRB_VERSION }}-
 
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
@@ -64,18 +68,49 @@ jobs:
         uses: actions/cache@v4
         with:
           path: C:\vcpkg\installed
-          key: ${{ runner.os }}-vcpkg-${{ env.VCPKGRS_TRIPLET }}-hwcodec-v1
+          key: win2022-vcpkg-${{ env.VCPKGRS_TRIPLET }}-${{ hashFiles('vcpkg.json', 'res/vcpkg/**') }}
           restore-keys: |
-            ${{ runner.os }}-vcpkg-${{ env.VCPKGRS_TRIPLET }}-
+            win2022-vcpkg-${{ env.VCPKGRS_TRIPLET }}-
 
-      - name: Install vcpkg dependencies
+      - name: Install vcpkg dependencies (manifest mode)
         run: |
-          Push-Location $env:VCPKG_ROOT
-          if (-not (Test-Path ".\vcpkg.exe")) {
-            .\bootstrap-vcpkg.bat -disableMetrics
+          $installedRoot = "$env:VCPKG_ROOT\installed\$env:VCPKGRS_TRIPLET"
+          $hasAvcodec = Test-Path "$installedRoot\include\libavcodec\avcodec.h"
+          $hasLibmfx  = Test-Path "$installedRoot\lib\libmfx.lib"
+
+          if (-not ($hasAvcodec -and $hasLibmfx)) {
+            if (-not (Test-Path "$env:VCPKG_ROOT\vcpkg.exe")) {
+              Push-Location $env:VCPKG_ROOT
+              .\bootstrap-vcpkg.bat -disableMetrics
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              Pop-Location
+            }
+
+            if (Test-Path "$env:VCPKG_ROOT\.git") {
+              $isShallow = (git -C $env:VCPKG_ROOT rev-parse --is-shallow-repository).Trim()
+              if ($isShallow -eq "true") {
+                git -C $env:VCPKG_ROOT fetch --unshallow origin
+              } else {
+                git -C $env:VCPKG_ROOT fetch origin
+              }
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+
+            # Ejecutar desde la raíz del repo para usar vcpkg.json y ./res/vcpkg
+            & "$env:VCPKG_ROOT\vcpkg.exe" install `
+              --triplet $env:VCPKGRS_TRIPLET `
+              --x-install-root="$env:VCPKG_ROOT\installed"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
-          .\vcpkg.exe install --triplet $env:VCPKGRS_TRIPLET libvpx libyuv opus aom "ffmpeg[amf,core,nvcodec,qsv]"
-          Pop-Location
+
+          if (-not (Test-Path "$installedRoot\include\libavcodec\avcodec.h")) {
+            Write-Error "Falta libavcodec/avcodec.h en $installedRoot\include"
+            exit 1
+          }
+          if (-not (Test-Path "$installedRoot\lib\libmfx.lib")) {
+            Write-Error "Falta libmfx.lib en $installedRoot\lib"
+            exit 1
+          }
 
       - name: Get Flutter dependencies
         working-directory: flutter
@@ -86,17 +121,22 @@ jobs:
           $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
           if (-not (Get-Command cargo-expand -ErrorAction SilentlyContinue)) {
             cargo install cargo-expand --locked
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
           if (-not (Get-Command flutter_rust_bridge_codegen -ErrorAction SilentlyContinue)) {
             cargo install flutter_rust_bridge_codegen --version ${{ env.FRB_VERSION }} --features uuid --locked
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
           flutter_rust_bridge_codegen `
             --rust-input src/flutter_ffi.rs `
             --dart-output flutter/lib/generated_bridge.dart `
             --llvm-path "C:\Program Files\LLVM"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build RustDesk (Rust core + Flutter Windows UI)
-        run: python build.py --portable --flutter --hwcodec --skip-portable-pack
+        run: |
+          python build.py --portable --flutter --hwcodec --skip-portable-pack
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Package portable build
         run: |
@@ -104,6 +144,7 @@ jobs:
           Copy-Item -Path "flutter\build\windows\x64\runner\Release\*" -Destination "dist\" -Recurse -Force
           Copy-Item -Path "target\release\librustdesk.dll" -Destination "dist\" -Force -ErrorAction SilentlyContinue
           Copy-Item -Path "target\release\rustdesk.dll" -Destination "dist\" -Force -ErrorAction SilentlyContinue
+          Copy-Item -Path "target\release\dylib_virtual_display.dll" -Destination "dist\" -Force -ErrorAction SilentlyContinue
           if (-not (Get-ChildItem -Path "dist" -Filter "*.exe")) {
             Write-Error "No se encontró el ejecutable .exe en dist/"
             exit 1
