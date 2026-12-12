@@ -140,6 +140,21 @@ jobs:
             --llvm-path "C:\Program Files\LLVM"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Patch build.py for Cargo 1.100 layout
+        run: |
+          $buildPy = Get-Content -Raw "build.py"
+          $pattern = "['""]target/release/deps/dylib_virtual_display\.dll['""]"
+          $replacement = "next(str(p) for p in [__import__('pathlib').Path('target/release/dylib_virtual_display.dll'), __import__('pathlib').Path('target/release/deps/dylib_virtual_display.dll'), *__import__('pathlib').Path('target/release').rglob('dylib_virtual_display.dll')] if p.exists())"
+          if ($buildPy -match $pattern) {
+            $buildPy = $buildPy -replace $pattern, $replacement
+            Set-Content -Path "build.py" -Value $buildPy -NoNewline
+            python -m py_compile build.py
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            Write-Host "Parcheado build.py para localizar dylib_virtual_display.dll en Cargo >= 1.100."
+          } else {
+            Write-Host "No se encontró la ruta legacy en build.py; continuando sin parche."
+          }
+
       - name: Build RustDesk (Rust core + Flutter Windows UI)
         run: |
           python build.py --portable --flutter --hwcodec --skip-portable-pack
