@@ -1,114 +1,168 @@
-name: Build RustDesk Fotolab (Windows)
+name: Build Custom RustDesk Windows
 
 on:
-  push:
-    branches: [ master ]
   workflow_dispatch:
 
 env:
-  RENDEZVOUS_SERVER: ${{ secrets.RENDEZVOUS_SERVER }}
-  RS_PUB_KEY: ${{ secrets.RS_PUB_KEY }}
   VCPKG_ROOT: C:\vcpkg
+  VCPKG_DEFAULT_TRIPLET: x64-windows-static-md
+  RUSTFLAGS: -C target-feature=+crt-static
+  CARGO_TERM_COLOR: always
 
 jobs:
   build-windows:
     runs-on: windows-latest
+    timeout-minutes: 90
 
     steps:
-      - name: Checkout repository
+      - name: Checkout repositorio y submódulos
         uses: actions/checkout@v4
         with:
           submodules: recursive
 
-      - name: Verify Secrets are present
-        shell: pwsh
-        run: |
-          if ([string]::IsNullOrWhiteSpace($env:RENDEZVOUS_SERVER)) { throw "Falta el secret RENDEZVOUS_SERVER" }
-          if ([string]::IsNullOrWhiteSpace($env:RS_PUB_KEY)) { throw "Falta el secret RS_PUB_KEY" }
-          Write-Host "Secrets cargados correctamente."
-
-      - name: Inject Rendezvous Server and Public Key into source
-        shell: pwsh
-        run: |
-          $configFile = "libs\hbb_common\src\config.rs"
-          if (-Not (Test-Path $configFile)) {
-            throw "No se encuentra $configFile"
-          }
-          $content = Get-Content $configFile -Raw
-          # Reemplaza el servidor por defecto y la clave publica en config.rs
-          $content = $content -replace 'pub const RENDEZVOUS_SERVERS: &\[&str\] = &\[[^\]]*\];', "pub const RENDEZVOUS_SERVERS: &[&str] = &[`"$($env:RENDEZVOUS_SERVER)`"];"
-          $content = $content -replace 'pub const RS_PUB_KEY: &str = "[^"]*";', "pub const RS_PUB_KEY: &str = `"$($env:RS_PUB_KEY)`";"
-          Set-Content -Path $configFile -Value $content -NoNewline
-          Write-Host "Servidor y clave inyectados en config.rs"
-
-      - name: Install unzip (required by flutter-action on windows-2025)
-        run: choco install unzip -y
-
-      - name: Setup Rust
+      - name: Configurar Rust
         uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: stable
           targets: x86_64-pc-windows-msvc
 
-      - name: Cache Cargo binaries and registry
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/bin/
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-
+      - name: Caché de Cargo
+        uses: Swatinem/rust-cache@v2
 
-      - name: Setup Flutter
+      - name: Configurar Flutter
         uses: subosito/flutter-action@v2
         with:
           channel: stable
-          architecture: X64
+          architecture: x64
           cache: true
 
-      - name: Cache vcpkg dependencies
+      - name: Detectar LIBCLANG_PATH
+        shell: pwsh
+        run: |
+          $candidates = @(
+            "C:\Program Files\LLVM\bin",
+            "C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Tools\Llvm\x64\bin",
+            "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Tools\Llvm\x64\bin"
+          )
+          $found = $candidates | Where-Object { Test-Path "$_\libclang.dll" } | Select-Object -First 1
+          if (-not $found) {
+            $dll = Get-ChildItem -Path "C:\Program Files" -Filter "libclang.dll" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($dll) { $found = $dll.DirectoryName }
+          }
+          if (-not $found) {
+            Write-Error "No se encontró libclang.dll en el runner."
+            exit 1
+          }
+          echo "LIBCLANG_PATH=$found" >> $env:GITHUB_ENV
+          Write-Host "LIBCLANG_PATH configurado en: $found"
+
+      - name: Caché de dependencias vcpkg
+        id: cache-vcpkg
         uses: actions/cache@v4
         with:
           path: C:\vcpkg\installed
-          key: ${{ runner.os }}-vcpkg-${{ hashFiles('vcpkg.json') }}
-          restore-keys: |
-            ${{ runner.os }}-vcpkg-
+          key: vcpkg-win-x64-static-md-libvpx-libyuv-opus-aom-v1
 
-      - name: Install vcpkg dependencies
+      - name: Instalar dependencias nativas con vcpkg
+        if: steps.cache-vcpkg.outputs.cache-hit != 'true'
+        shell: pwsh
         run: |
-          cd C:\vcpkg
-          .\bootstrap-vcpkg.bat -disableMetrics
-          .\vcpkg.exe install --triplet x64-windows-static-md libvpx libyuv opus aom
+          C:\vcpkg\vcpkg.exe install `
+            libvpx:x64-windows-static-md `
+            libyuv:x64-windows-static-md `
+            opus:x64-windows-static-md `
+            aom:x64-windows-static-md
 
-      - name: Generate Flutter Rust Bridge bindings
+      - name: Inyectar servidor y clave pública en config.rs
+        shell: pwsh
+        env:
+          RENDEZVOUS_SERVER: ${{ secrets.RENDEZVOUS_SERVER }}
+          RS_PUB_KEY: ${{ secrets.RS_PUB_KEY }}
         run: |
-          cargo install cargo-expand
-          cargo install flutter_rust_bridge_codegen --version 1.82.6
-          flutter_rust_bridge_codegen --rust-input src/flutter_ffi.rs --dart-output flutter/lib/generated_bridge.dart --c-output flutter/windows/runner/bridge_generated.h
+          if ([string]::IsNullOrWhiteSpace($env:RENDEZVOUS_SERVER) -or [string]::IsNullOrWhiteSpace($env:RS_PUB_KEY)) {
+            Write-Error "Faltan los secrets RENDEZVOUS_SERVER o RS_PUB_KEY en el repositorio."
+            exit 1
+          }
 
-      - name: Build RustDesk core (Rust)
+          $configPath = "libs\hbb_common\src\config.rs"
+          $content = Get-Content -Path $configPath -Raw -Encoding UTF8
+
+          $server = $env:RENDEZVOUS_SERVER.Trim()
+          $pubKey = $env:RS_PUB_KEY.Trim()
+
+          $content = [regex]::Replace(
+            $content,
+            'pub const RENDEZVOUS_SERVERS:\s*&\[&str\]\s*=\s*&\[[^\]]*\];',
+            { param($m) "pub const RENDEZVOUS_SERVERS: &[&str] = &[`"$server`"];" }
+          )
+
+          $content = [regex]::Replace(
+            $content,
+            'pub const RS_PUB_KEY:\s*&str\s*=\s*"[^"]*";',
+            { param($m) "pub const RS_PUB_KEY: &str = `"$pubKey`";" }
+          )
+
+          Set-Content -Path $configPath -Value $content -Encoding UTF8 -NoNewline
+          Write-Host "config.rs actualizado correctamente."
+
+      - name: Instalar cargo-expand y flutter_rust_bridge_codegen
+        shell: pwsh
         run: |
-          python build.py --flutter --hwcodec
+          cargo install cargo-expand --locked
 
-      - name: Build Flutter Windows UI
+          $cargoToml = Get-Content -Raw Cargo.toml
+          if ($cargoToml -match 'flutter_rust_bridge\s*=\s*(?:\{[^}]*version\s*=\s*)?"([^"]+)"') {
+            $frbVersion = $Matches[1].TrimStart('=^~')
+          } else {
+            $frbVersion = "1.80.1"
+          }
+          Write-Host "Instalando flutter_rust_bridge_codegen versión $frbVersion..."
+          cargo install flutter_rust_bridge_codegen --version $frbVersion --locked
+
+      - name: Generar bindings FFI (flutter_rust_bridge)
+        shell: pwsh
+        run: |
+          flutter_rust_bridge_codegen `
+            --rust-input src/flutter_ffi.rs `
+            --dart-output flutter/lib/generated_bridge.dart
+
+      - name: Compilar librería Rust (rustdesk.dll)
+        shell: pwsh
+        run: |
+          cargo build --release --lib --features flutter
+
+      - name: Descargar sciter.dll
+        shell: pwsh
+        run: |
+          Invoke-WebRequest `
+            -Uri "https://raw.githubusercontent.com/c-smile/sciter-js-sdk/main/bin/windows/x64/sciter.dll" `
+            -OutFile "target\release\sciter.dll"
+
+      - name: Compilar interfaz Flutter Windows
         working-directory: flutter
+        shell: pwsh
         run: |
+          flutter config --enable-windows-desktop
           flutter pub get
           flutter build windows --release
 
-      - name: Package portable / installer
+      - name: Empaquetar versión portable
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path dist
-          Copy-Item -Path "flutter\build\windows\x64\runner\Release\*" -Destination "dist\" -Recurse -Force
-          Copy-Item -Path "target\release\rustdesk.dll" -Destination "dist\" -Force -ErrorAction SilentlyContinue
-          Copy-Item -Path "target\release\librustdesk.dll" -Destination "dist\" -Force -ErrorAction SilentlyContinue
+          $releaseDir = if (Test-Path "flutter\build\windows\x64\runner\Release") {
+            "flutter\build\windows\x64\runner\Release"
+          } else {
+            "flutter\build\windows\runner\Release"
+          }
 
-      - name: Upload Windows Artifact
+          Copy-Item "target\release\rustdesk.dll" -Destination $releaseDir -Force
+          Copy-Item "target\release\sciter.dll" -Destination $releaseDir -Force
+
+          New-Item -ItemType Directory -Path "dist" -Force | Out-Null
+          Compress-Archive -Path "$releaseDir\*" -DestinationPath "dist\rustdesk-custom-windows-x64.zip" -Force
+
+      - name: Subir artefacto compilado
         uses: actions/upload-artifact@v4
         with:
-          name: rustdesk-fotolab-windows-x64
-          path: dist/
+          name: rustdesk-custom-windows-x64
+          path: dist/rustdesk-custom-windows-x64.zip
+          retention-days: 14
